@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::model::{
     ConnectionState, F1DriverRow, F1RaceControlMessage, F1Sector, F1SessionInfo, F1State,
-    F1TrackStatus, F1Weather, RgbColor,
+    F1TrackStatus, F1Weather, RgbColor, mark_session_fastest,
 };
 
 const F1_STATIC_SESSION_INFO: &str = "https://livetiming.formula1.com/static/SessionInfo.json";
@@ -825,6 +825,12 @@ fn parse_drivers(raw_topics: &BTreeMap<String, Value>) -> Vec<F1DriverRow> {
 
         rows.push(row);
     }
+
+    mark_session_fastest(
+        &mut rows,
+        |r| r.best_lap.as_str(),
+        |r, v| r.best_lap_overall_fastest = v,
+    );
 
     rows.sort_by(|a, b| {
         let pa = if a.position == 0 { 999 } else { a.position };

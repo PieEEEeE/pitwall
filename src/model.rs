@@ -41,6 +41,59 @@ impl RgbColor {
     }
 }
 
+/// Parses lap time strings like `1:27.335`, `1'29.271`, or `58.123` into seconds.
+pub fn parse_lap_time(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    if t.is_empty() || t == "-" {
+        return None;
+    }
+    let normalized = t.replace('\'', ":");
+    let mut total = 0.0;
+    for part in normalized.split(':') {
+        total = total * 60.0 + part.trim().parse::<f64>().ok()?;
+    }
+    (total > 0.0).then_some(total)
+}
+
+/// Marks the row(s) holding the fastest best lap of the session.
+pub fn mark_session_fastest<T>(rows: &mut [T], best: impl Fn(&T) -> &str, set: impl Fn(&mut T, bool)) {
+    let fastest = rows
+        .iter()
+        .filter_map(|r| parse_lap_time(best(r)))
+        .fold(f64::INFINITY, f64::min);
+    for r in rows.iter_mut() {
+        let is_fastest = fastest.is_finite()
+            && parse_lap_time(best(r)).is_some_and(|t| (t - fastest).abs() < 0.0005);
+        set(r, is_fastest);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lap_times() {
+        let close = |a: Option<f64>, b: f64| a.is_some_and(|v| (v - b).abs() < 1e-9);
+        assert!(close(parse_lap_time("1:27.335"), 87.335));
+        assert!(close(parse_lap_time("1'29.271"), 89.271));
+        assert!(close(parse_lap_time("58.5"), 58.5));
+        assert_eq!(parse_lap_time(""), None);
+        assert_eq!(parse_lap_time("-"), None);
+    }
+
+    #[test]
+    fn marks_only_session_fastest() {
+        let mut laps = vec![
+            ("1:28.070".to_string(), false),
+            ("1:27.335".to_string(), false),
+            ("".to_string(), false),
+        ];
+        mark_session_fastest(&mut laps, |r| r.0.as_str(), |r, v| r.1 = v);
+        assert_eq!(laps.iter().map(|r| r.1).collect::<Vec<_>>(), [false, true, false]);
+    }
+}
+
 // =======================
 // Formula 1 Timing Models
 // =======================
@@ -69,6 +122,7 @@ pub struct F1DriverRow {
     pub last_lap_personal_fastest: bool,
     pub best_lap: String,
     pub best_lap_num: Option<u32>,
+    pub best_lap_overall_fastest: bool,
     pub laps_completed: Option<u32>,
     pub sectors: [F1Sector; 3],
     pub speed_trap: String,
@@ -198,6 +252,7 @@ pub struct MotoGpRiderRow {
     pub color: Option<RgbColor>,
     pub best_lap: String,
     pub best_lap_num: u32,
+    pub best_lap_overall_fastest: bool,
     pub last_lap: String,
     pub total_laps: u32,
     pub gap_first: String,

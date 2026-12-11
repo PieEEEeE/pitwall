@@ -9,6 +9,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::model::{
     ConnectionState, MotoGpRiderRow, MotoGpSessionInfo, MotoGpState, RgbColor,
+    mark_session_fastest,
 };
 
 const MOTOGP_LIVE_URL: &str =
@@ -184,6 +185,7 @@ pub fn parse_motogp_payload(root: &Value, poll_num: u64) -> MotoGpState {
                 color: RgbColor::from_hex(&get_str(r, "color")),
                 best_lap: clean_lap_time(&get_str(r, "lap_time")),
                 best_lap_num,
+                best_lap_overall_fastest: false,
                 last_lap: clean_lap_time(&get_str(r, "last_lap_time")),
                 total_laps,
                 gap_first: get_str(r, "gap_first"),
@@ -194,6 +196,12 @@ pub fn parse_motogp_payload(root: &Value, poll_num: u64) -> MotoGpState {
             });
         }
     }
+
+    mark_session_fastest(
+        &mut riders,
+        |r| r.best_lap.as_str(),
+        |r, v| r.best_lap_overall_fastest = v,
+    );
 
     riders.sort_by(|a, b| {
         let a_classified = a.pos > 0;

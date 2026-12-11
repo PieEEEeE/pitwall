@@ -474,7 +474,11 @@ fn build_f1_row(d: &F1DriverRow, compact: bool) -> Row<'static> {
             } else {
                 d.best_lap.clone()
             })
-            .style(Style::default().fg(CYAN_ACCENT)),
+            .style(if d.best_lap_overall_fastest {
+                Style::default().fg(PURPLE_BEST).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(CYAN_ACCENT)
+            }),
             format_sector_cell(&d.sectors[0]),
             format_sector_cell(&d.sectors[1]),
             format_sector_cell(&d.sectors[2]),
@@ -875,7 +879,7 @@ fn build_motogp_row(r: &MotoGpRiderRow, compact: bool) -> Row<'static> {
         ),
     ]));
 
-    let best_style = if r.pos == 1 {
+    let best_style = if r.best_lap_overall_fastest {
         Style::default().fg(PURPLE_BEST).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(CYAN_ACCENT)
