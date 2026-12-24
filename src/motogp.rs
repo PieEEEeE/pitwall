@@ -212,6 +212,11 @@ pub fn parse_motogp_payload(root: &Value, poll_num: u64) -> MotoGpState {
             .then_with(|| a.pos.cmp(&b.pos))
     });
 
+    let fastest_lap_holder = riders
+        .iter()
+        .find(|r| r.best_lap_overall_fastest && r.best_lap != "-" && !r.best_lap.is_empty())
+        .map(|r| (r.short_name.clone(), r.best_lap.clone(), r.best_lap_num));
+
     let connection = match session.session_status_id.as_str() {
         "S" | "R" | "I" => ConnectionState::Live,
         _ => ConnectionState::Connected,
@@ -221,6 +226,7 @@ pub fn parse_motogp_payload(root: &Value, poll_num: u64) -> MotoGpState {
         connection,
         session,
         riders,
+        fastest_lap_holder,
         last_update: Some(Utc::now()),
         polls_completed: poll_num,
         endpoint_info: MOTOGP_LIVE_URL.to_string(),

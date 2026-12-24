@@ -55,6 +55,17 @@ pub fn parse_lap_time(raw: &str) -> Option<f64> {
     (total > 0.0).then_some(total)
 }
 
+/// Formats a signed lap-time difference in seconds, e.g. `-0.241s` or `+0.388s`.
+pub fn format_delta_secs(delta: f64) -> String {
+    if delta.abs() < 0.0005 {
+        "0.000s".to_string()
+    } else if delta > 0.0 {
+        format!("+{delta:.3}s")
+    } else {
+        format!("{delta:.3}s")
+    }
+}
+
 /// Marks the row(s) holding the fastest best lap of the session.
 pub fn mark_session_fastest<T>(rows: &mut [T], best: impl Fn(&T) -> &str, set: impl Fn(&mut T, bool)) {
     let fastest = rows
@@ -83,6 +94,13 @@ mod tests {
     }
 
     #[test]
+    fn formats_signed_deltas() {
+        assert_eq!(format_delta_secs(-0.241), "-0.241s");
+        assert_eq!(format_delta_secs(0.388), "+0.388s");
+        assert_eq!(format_delta_secs(0.0), "0.000s");
+    }
+
+    #[test]
     fn marks_only_session_fastest() {
         let mut laps = vec![
             ("1:28.070".to_string(), false),
@@ -98,18 +116,57 @@ mod tests {
 // Formula 1 Timing Models
 // =======================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum F1MiniSectorStatus {
+    Empty,
+    Yellow,
+    Green,
+    Purple,
+    PitLane,
+}
+
+impl F1MiniSectorStatus {
+    pub fn from_code(code: u64) -> Self {
+        match code {
+            2048 => Self::Yellow,
+            2049 => Self::Green,
+            2051 => Self::Purple,
+            2064 => Self::PitLane,
+            _ => Self::Empty,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct F1Sector {
     pub value: String,
     pub overall_fastest: bool,
     pub personal_fastest: bool,
     pub stopped: bool,
+    pub segments: Vec<F1MiniSectorStatus>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct F1Stint {
+    pub compound: String,
+    pub total_laps: Option<u32>,
+    pub new_tyre: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct F1Speeds {
+    pub i1: String,
+    pub i2: String,
+    pub fl: String,
+    pub st: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct F1DriverRow {
     pub position: u32,
     pub position_str: String,
+    pub grid_position: Option<u32>,
+    pub position_gain: Option<i32>,
     pub racing_number: String,
     pub tla: String,
     pub full_name: String,
@@ -126,10 +183,12 @@ pub struct F1DriverRow {
     pub laps_completed: Option<u32>,
     pub sectors: [F1Sector; 3],
     pub speed_trap: String,
+    pub speeds: F1Speeds,
     pub tyre_compound: String,
     pub tyre_age: Option<u32>,
     pub tyre_new: bool,
     pub stints: usize,
+    pub stint_history: Vec<F1Stint>,
     pub in_pit: bool,
     pub pit_out: bool,
     pub retired: bool,
@@ -193,6 +252,7 @@ pub struct F1State {
     pub track_status: F1TrackStatus,
     pub weather: F1Weather,
     pub drivers: Vec<F1DriverRow>,
+    pub fastest_lap_holder: Option<(String, String, Option<u32>)>,
     pub race_control: Vec<F1RaceControlMessage>,
     pub last_update: Option<DateTime<Utc>>,
     pub messages_received: u64,
@@ -207,6 +267,7 @@ impl Default for F1State {
             track_status: F1TrackStatus::default(),
             weather: F1Weather::default(),
             drivers: Vec::new(),
+            fastest_lap_holder: None,
             race_control: Vec::new(),
             last_update: None,
             messages_received: 0,
@@ -267,6 +328,7 @@ pub struct MotoGpState {
     pub connection: ConnectionState,
     pub session: MotoGpSessionInfo,
     pub riders: Vec<MotoGpRiderRow>,
+    pub fastest_lap_holder: Option<(String, String, u32)>,
     pub last_update: Option<DateTime<Utc>>,
     pub polls_completed: u64,
     pub endpoint_info: String,
@@ -278,6 +340,7 @@ impl Default for MotoGpState {
             connection: ConnectionState::Connecting,
             session: MotoGpSessionInfo::default(),
             riders: Vec::new(),
+            fastest_lap_holder: None,
             last_update: None,
             polls_completed: 0,
             endpoint_info: "https://api.motogp.pulselive.com/motogp/v1/timing-gateway/livetiming-lite"

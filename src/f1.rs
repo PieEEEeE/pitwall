@@ -19,8 +19,9 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use url::Url;
 
 use crate::model::{
-    ConnectionState, F1DriverRow, F1RaceControlMessage, F1Sector, F1SessionInfo, F1State,
-    F1TrackStatus, F1Weather, RgbColor, mark_session_fastest,
+    ConnectionState, F1DriverRow, F1MiniSectorStatus, F1RaceControlMessage, F1Sector,
+    F1SessionInfo, F1Speeds, F1State, F1Stint, F1TrackStatus, F1Weather, RgbColor,
+    mark_session_fastest,
 };
 
 const F1_STATIC_SESSION_INFO: &str = "https://livetiming.formula1.com/static/SessionInfo.json";
@@ -545,6 +546,10 @@ fn build_f1_state(
     let track_status = parse_track_status(raw_topics);
     let weather = parse_weather(raw_topics);
     let drivers = parse_drivers(raw_topics);
+    let fastest_lap_holder = drivers
+        .iter()
+        .find(|d| d.best_lap_overall_fastest && !d.best_lap.is_empty())
+        .map(|d| (d.tla.clone(), d.best_lap.clone(), d.best_lap_num));
     let race_control = parse_race_control(raw_topics);
 
     F1State {
@@ -553,6 +558,7 @@ fn build_f1_state(
         track_status,
         weather,
         drivers,
+        fastest_lap_holder,
         race_control,
         last_update: None,
         messages_received,
@@ -752,6 +758,7 @@ fn parse_drivers(raw_topics: &BTreeMap<String, Value>) -> Vec<F1DriverRow> {
                         _ => None,
                     };
                     if let Some(sec) = sec_opt {
+                        let segments = parse_mini_sectors(sec.get("Segments"));
                         row.sectors[idx] = F1Sector {
                             value: get_str(sec, "Value"),
                             overall_fastest: sec
@@ -763,23 +770,26 @@ fn parse_drivers(raw_topics: &BTreeMap<String, Value>) -> Vec<F1DriverRow> {
                                 .and_then(Value::as_bool)
                                 == Some(true),
                             stopped: sec.get("Stopped").and_then(Value::as_bool) == Some(true),
+                            segments,
                         };
                     }
                 }
             }
 
-            // Speed trap
+            // Speed traps (I1, I2, FL, ST)
             if let Some(speeds) = t.get("Speeds") {
-                let st = speeds.get("ST").map(|v| get_str(v, "Value")).unwrap_or_default();
-                let fl = speeds.get("FL").map(|v| get_str(v, "Value")).unwrap_or_default();
+                let i1 = speeds.get("I1").map(|v| get_str(v, "Value")).unwrap_or_default();
                 let i2 = speeds.get("I2").map(|v| get_str(v, "Value")).unwrap_or_default();
+                let fl = speeds.get("FL").map(|v| get_str(v, "Value")).unwrap_or_default();
+                let st = speeds.get("ST").map(|v| get_str(v, "Value")).unwrap_or_default();
                 row.speed_trap = if !st.is_empty() {
-                    st
+                    st.clone()
                 } else if !fl.is_empty() {
-                    fl
+                    fl.clone()
                 } else {
-                    i2
+                    i2.clone()
                 };
+                row.speeds = F1Speeds { i1, i2, fl, st };
             }
 
             row.in_pit = t.get("InPit").and_then(Value::as_bool) == Some(true);
@@ -789,8 +799,20 @@ fn parse_drivers(raw_topics: &BTreeMap<String, Value>) -> Vec<F1DriverRow> {
             row.knocked_out = t.get("KnockedOut").and_then(Value::as_bool) == Some(true);
         }
 
-        // 3. Tyre stints from TimingAppData.Lines[num].Stints
+        // 3. Tyre stints & grid position from TimingAppData.Lines[num]
         if let Some(app) = app_lines.and_then(|m| m.get(num)) {
+            row.grid_position = app
+                .get("GridPos")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+                .filter(|&g| g > 0)
+                .map(|n| n as u32);
+
+            if let (Some(grid), pos) = (row.grid_position, row.position) {
+                if pos > 0 {
+                    row.position_gain = Some(grid as i32 - pos as i32);
+                }
+            }
+
             if let Some(stints_val) = app.get("Stints") {
                 let stint_list: Vec<&Value> = match stints_val {
                     Value::Array(arr) => arr.iter().collect(),
@@ -805,13 +827,31 @@ fn parse_drivers(raw_topics: &BTreeMap<String, Value>) -> Vec<F1DriverRow> {
                     _ => Vec::new(),
                 };
                 row.stints = stint_list.len();
-                if let Some(latest) = stint_list.last() {
-                    row.tyre_compound = get_str(latest, "Compound");
-                    row.tyre_age = latest
-                        .get("TotalLaps")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                        .map(|n| n as u32);
-                    row.tyre_new = get_str(latest, "New").eq_ignore_ascii_case("true");
+                row.stint_history = stint_list
+                    .iter()
+                    .filter_map(|s| {
+                        let compound = get_str(s, "Compound");
+                        let total_laps = s
+                            .get("TotalLaps")
+                            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                            .map(|n| n as u32);
+                        let new_tyre = get_str(s, "New").eq_ignore_ascii_case("true");
+                        if compound.is_empty() && total_laps.is_none() {
+                            None
+                        } else {
+                            Some(F1Stint {
+                                compound,
+                                total_laps,
+                                new_tyre,
+                            })
+                        }
+                    })
+                    .collect();
+
+                if let Some(latest) = row.stint_history.last() {
+                    row.tyre_compound = latest.compound.clone();
+                    row.tyre_age = latest.total_laps;
+                    row.tyre_new = latest.new_tyre;
                 }
             }
         }
@@ -916,8 +956,36 @@ fn parse_race_control(raw_topics: &BTreeMap<String, Value>) -> Vec<F1RaceControl
     }
 
     messages.reverse(); // newest first
-    messages.truncate(40);
+    messages.truncate(100);
     messages
+}
+
+fn parse_mini_sectors(segments_val: Option<&Value>) -> Vec<F1MiniSectorStatus> {
+    let Some(val) = segments_val else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match val {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(map) => {
+            let mut idx: Vec<(usize, &Value)> = map
+                .iter()
+                .filter_map(|(k, v)| Some((k.parse::<usize>().ok()?, v)))
+                .collect();
+            idx.sort_by_key(|(i, _)| *i);
+            idx.into_iter().map(|(_, v)| v).collect()
+        }
+        _ => Vec::new(),
+    };
+    items
+        .into_iter()
+        .map(|seg| {
+            let code = seg
+                .get("Status")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                .unwrap_or(0);
+            F1MiniSectorStatus::from_code(code)
+        })
+        .collect()
 }
 
 fn get_str(v: &Value, key: &str) -> String {
@@ -960,5 +1028,66 @@ mod tests {
         assert_eq!(base["Sectors"][0]["Value"], "28.100");
         assert_eq!(base["Sectors"][1]["Value"], "35.420");
         assert_eq!(base["Sectors"][1]["OverallFastest"], true);
+    }
+
+    #[test]
+    fn parses_grid_gain_stints_and_mini_sectors() {
+        let mut topics = BTreeMap::new();
+        topics.insert(
+            "DriverList".to_string(),
+            json!({
+                "1": { "Tla": "VER", "FullName": "Max VERSTAPPEN", "TeamName": "Red Bull Racing", "TeamColour": "3671C6" }
+            }),
+        );
+        topics.insert(
+            "TimingData".to_string(),
+            json!({
+                "Lines": {
+                    "1": {
+                        "Position": "2",
+                        "BestLapTime": { "Value": "1:27.335", "Lap": 42 },
+                        "Sectors": [
+                            { "Value": "17.100", "OverallFastest": true, "Segments": [{"Status": 2051}, {"Status": 2049}, {"Status": 2048}] },
+                            { "Value": "36.200", "PersonalFastest": true },
+                            { "Value": "34.035" }
+                        ],
+                        "Speeds": { "I1": {"Value": "290"}, "I2": {"Value": "305"}, "FL": {"Value": "255"}, "ST": {"Value": "328"} }
+                    }
+                }
+            }),
+        );
+        topics.insert(
+            "TimingAppData".to_string(),
+            json!({
+                "Lines": {
+                    "1": {
+                        "GridPos": "5",
+                        "Stints": [
+                            { "Compound": "MEDIUM", "TotalLaps": 18, "New": "true" },
+                            { "Compound": "HARD", "TotalLaps": 24, "New": "false" }
+                        ]
+                    }
+                }
+            }),
+        );
+
+        let drivers = parse_drivers(&topics);
+        assert_eq!(drivers.len(), 1);
+        let d = &drivers[0];
+        assert_eq!(d.grid_position, Some(5));
+        assert_eq!(d.position_gain, Some(3));
+        assert_eq!(d.stint_history.len(), 2);
+        assert_eq!(d.stint_history[0].compound, "MEDIUM");
+        assert_eq!(d.stint_history[1].compound, "HARD");
+        assert_eq!(d.speeds.st, "328");
+        assert_eq!(
+            d.sectors[0].segments,
+            vec![
+                F1MiniSectorStatus::Purple,
+                F1MiniSectorStatus::Green,
+                F1MiniSectorStatus::Yellow
+            ]
+        );
+        assert!(d.best_lap_overall_fastest);
     }
 }
